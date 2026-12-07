@@ -80,7 +80,17 @@ const closeModal=()=>$('modalBack').classList.remove('show');
 $('fType').onchange=()=>$('amountField').style.display=$('fType').value==='payment'?'block':'none';
 $('addBtn').onclick=$('fab').onclick=()=>openModal();$('cancelBtn').onclick=closeModal;$('modalBack').onclick=e=>{if(e.target===$('modalBack'))closeModal()};
 $('itemForm').onsubmit=e=>{e.preventDefault();let d={title:$('fTitle').value.trim(),type:$('fType').value,priority:$('fPriority').value,date:$('fDate').value,time:$('fTime').value,reminder:$('fReminder').value,notes:$('fNotes').value.trim(),amount:$('fAmount').value,repeat:$('fRepeat').value};d.repeatDay=d.repeat&&d.date?from(d.date).getDate():undefined;if(editing){db.items=db.items.map(x=>x.id===editing?{...x,...d}:x)}else db.items.push({id:uid(),...d,done:false,created:todayISO});closeModal();save();toast('Saved to your planner')};
-$('deleteBtn').onclick=()=>{if(editing&&confirm('Delete this item?')){db.items=db.items.filter(x=>x.id!==editing);closeModal();save();toast('Deleted')}};
+$('deleteBtn').onclick=()=>{let x=db.items.find(i=>i.id===editing);if(!x)return;let links=Object.entries(x.googleLinks||{}).filter(([,l])=>l?.eventId),accs=links.map(([id])=>db.googleAccounts.find(a=>a.id===id)?.email).filter(Boolean);
+ let msg=x.googleShared?`Hide “${x.title}”?\n\nIt comes from a calendar shared with you (${x.googleShared.calendarName||'shared'}), so it is only removed from Daymark and will not come back on sync.`:links.length?`Delete “${x.title}”?\n\nIt will also be deleted from Google Calendar${accs.length?' ('+accs.join(', ')+')':''}.`:'Delete this item?';
+ if(!confirm(msg))return;
+ db.googleDeleted=db.googleDeleted||[];
+ if(x.googleShared)db.googleDeleted.push({account:x.googleShared.account,calendarId:x.googleShared.calendarId,eventId:x.googleShared.eventId,pending:false,at:todayISO});
+ for(const [acc,l] of links)db.googleDeleted.push({account:acc,calendarId:l.calendarId,eventId:l.eventId,daymarkId:x.id,pending:true,at:todayISO});
+ db.googleDeleted=db.googleDeleted.slice(-5000);
+ db.items=db.items.filter(i=>i.id!==x.id);closeModal();save();
+ let ready=[...new Set(links.map(([acc])=>acc))].filter(acc=>googleTokens.has(acc));
+ if(ready.length)Promise.all(ready.map(acc=>pushGoogleDeletes(acc,googleTokens.get(acc)))).then(r=>{let n=r.reduce((s,v)=>s+v.deleted,0);localStorage.setItem(STORE,JSON.stringify(db));toast(n?'Deleted from Daymark and Google Calendar':'Deleted')}).catch(()=>toast('Deleted here · Google will be updated on next sync'));
+ else toast(links.length?'Deleted · it will be removed from Google on next sync':x.googleShared?'Hidden from Daymark':'Deleted')};
 window.daymarkAdd=()=>openModal();
 function parseDate(text,base=today){let l=text.toLowerCase(),d=null;const startOfDay=x=>{let y=new Date(x);y.setHours(0,0,0,0);return y};
 const exact=l.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);if(exact)d=new Date(+exact[1],+exact[2]-1,+exact[3]);
@@ -207,12 +217,16 @@ function googleItemFromEvent(ev,accountId,calendarId){
  const start=ev.start?.dateTime||ev.start?.date;if(!start)return null;
  return {id:meta.daymarkId||uid(),title:ev.summary||'(Untitled Google event)',type,date:start.slice(0,10),time:ev.start?.dateTime?start.slice(11,16):'',priority:priorityValue,reminder:meta.daymarkReminder||'none',notes:cleanNotes,amount:meta.daymarkAmount||'',done:meta.daymarkDone==='true',created:todayISO,googleLinks:{[accountId]:{eventId:ev.id,calendarId,etag:ev.etag}},googleImported:true,googleImportedFrom:accountId,googleRemoteDaymarkId:meta.daymarkId||''};
 }
+// Events deleted in Daymark: remove them from Google, and never import them again (even if Google refuses the delete, e.g. birthdays).
+async function pushGoogleDeletes(accountId,token){let deleted=0,failed=0;for(const t of (db.googleDeleted||[]).filter(t=>t.account===accountId&&t.pending)){try{await googleFetch(`calendars/${encodeURIComponent(t.calendarId||'primary')}/events/${encodeURIComponent(t.eventId)}`,token,{method:'DELETE'});deleted++}catch(err){if(/session expired/i.test(err.message))throw err;if(!/not found|deleted|gone/i.test(err.message))failed++}t.pending=false}return{deleted,failed}}
+const isDeletedInDaymark=(accountId,ev)=>(db.googleDeleted||[]).some(t=>t.account===accountId&&(t.eventId===ev.id||(t.daymarkId&&t.daymarkId===ev.extendedProperties?.private?.daymarkId)));
 async function syncGoogleAccount(accountId){
  let a=db.googleAccounts.find(x=>x.id===accountId),token=googleTokens.get(accountId);
  if(!a||!token){toast('Reconnect this Google account first.');return}
  const syncButton=document.querySelector(`[data-gsync="${CSS.escape(accountId)}"]`);if(syncButton){syncButton.disabled=true;syncButton.textContent='Syncing…'}
  try{
-  const remoteItems=await getAllGoogleEvents(a.calendarId||'primary',token);
+  const del=await pushGoogleDeletes(a.id,token);
+  const remoteItems=(await getAllGoogleEvents(a.calendarId||'primary',token)).filter(ev=>!isDeletedInDaymark(a.id,ev));
   let imported=0,updated=0,uploaded=0;
   // Pull Google events into this browser. Daymark metadata preserves item type and status across devices.
   for(let ev of remoteItems){
@@ -241,7 +255,7 @@ async function syncGoogleAccount(accountId){
    let events;try{events=await getAllGoogleEvents(calId,token,range)}catch(err){sharedFailed.push(cal.name);continue}
    const seen=new Set();
    for(const ev of events){
-    if(ev.status==='cancelled'||!ev.start)continue;
+    if(ev.status==='cancelled'||!ev.start||isDeletedInDaymark(a.id,ev))continue;
     if(ev.extendedProperties?.private?.daymarkId&&db.items.some(x=>x.id===ev.extendedProperties.private.daymarkId))continue;
     const start=ev.start.dateTime||ev.start.date;if(!start)continue;
     const key=a.id+'|'+calId+'|'+ev.id;seen.add(key);
@@ -278,7 +292,7 @@ async function syncGoogleAccount(accountId){
    }catch(err){if(/session expired/i.test(err.message))throw err;pushFailed++;lastPushError=x.title+': '+err.message}
   }
   a.lastSync='Last synced '+new Date().toLocaleString()+` · ${imported} imported, ${uploaded} uploaded`;
-  localStorage.setItem(STORE,JSON.stringify(db));render();renderGoogleAccounts();toast(`Sync complete: ${imported} imported, ${uploaded} uploaded, ${updated} updated (${remoteItems.length} Google events checked${shared.length?`, ${shared.length} shared calendar(s)`:''})`+(sharedFailed.length?` · Could not read: ${sharedFailed.join(', ')}`:'')+(pushFailed?` · ${pushFailed} item(s) could not be sent (${lastPushError})`:''));if(pushFailed)console.warn('Daymark sync: last push error →',lastPushError);if(skippedSpecial)console.info('Daymark sync: skipped',skippedSpecial,'special Google events (birthday / Gmail / focus time etc.)');
+  localStorage.setItem(STORE,JSON.stringify(db));render();renderGoogleAccounts();toast(`Sync complete: ${imported} imported, ${uploaded} uploaded, ${updated} updated${del.deleted?`, ${del.deleted} deleted`:''} (${remoteItems.length} Google events checked${shared.length?`, ${shared.length} shared calendar(s)`:''})`+(sharedFailed.length?` · Could not read: ${sharedFailed.join(', ')}`:'')+(pushFailed?` · ${pushFailed} item(s) could not be sent (${lastPushError})`:''));if(pushFailed)console.warn('Daymark sync: last push error →',lastPushError);if(skippedSpecial)console.info('Daymark sync: skipped',skippedSpecial,'special Google events (birthday / Gmail / focus time etc.)');
  }catch(e){toast('Sync failed: '+e.message)}
  finally{if(syncButton){syncButton.disabled=!googleTokens.has(accountId);syncButton.textContent='↻ Sync now'}}
 }
