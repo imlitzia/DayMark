@@ -221,19 +221,29 @@ async function syncGoogleAccount(accountId){
   }
   imported+=sharedCount;
   // Push eligible local items to the selected calendar. Imported items from another account stay in their source calendar.
+  // Special Google events (birthdays, "from Gmail", focus time, out of office, working location) cannot be rewritten, so they are never pushed back.
+  const remoteById=new Map(remoteItems.map(ev=>[ev.id,ev]));
+  const sig=x=>JSON.stringify([x.title,x.date,x.time||'',x.type,x.priority,x.reminder,x.done,x.notes||'',x.amount||'']);
+  // Items just pulled from Google already match Google: remember that so they are not re-uploaded for nothing.
+  for(const x of db.items){const l=x.googleLinks?.[a.id];if(!l?.eventId)continue;const ev=remoteById.get(l.eventId);if(!ev)continue;l.eventType=ev.eventType||'default';if(l.pulledEtag!==ev.etag&&x.googleImportedFrom===a.id){l.sig=sig(x);l.pulledEtag=ev.etag}}
+  let skippedSpecial=0,pushFailed=0,lastPushError='';
   for(let x of db.items){
    if(x.googleShared)continue;
    if(x.googleImportedFrom&&x.googleImportedFrom!==a.id)continue;
    if(!(a.syncTypes||['task','event','payment','work','personal']).includes(x.type||'task'))continue;
    if(!x.date||!/^\d{4}-\d\d-\d\d$/.test(x.date))continue;
-   x.googleLinks=x.googleLinks||{};let link=x.googleLinks[a.id],body=gEventBody(x);
-   if(link?.eventId){
-    try{let ev=await googleFetch(`calendars/${encodeURIComponent(a.calendarId)}/events/${encodeURIComponent(link.eventId)}`,token,{method:'PUT',body:JSON.stringify(body)});link.etag=ev.etag;uploaded++}
-    catch(err){if(String(err.message).includes('Not Found')){let ev=await googleFetch(`calendars/${encodeURIComponent(a.calendarId)}/events`,token,{method:'POST',body:JSON.stringify(body)});x.googleLinks[a.id]={eventId:ev.id,calendarId:a.calendarId,etag:ev.etag};uploaded++}else throw err}
-   }else{let ev=await googleFetch(`calendars/${encodeURIComponent(a.calendarId)}/events`,token,{method:'POST',body:JSON.stringify(body)});x.googleLinks[a.id]={eventId:ev.id,calendarId:a.calendarId,etag:ev.etag};uploaded++}
+   x.googleLinks=x.googleLinks||{};let link=x.googleLinks[a.id],body=gEventBody(x),s=sig(x);
+   try{
+    if(link?.eventId){
+     if(link.eventType&&link.eventType!=='default'){skippedSpecial++;continue}
+     if(link.sig===s)continue;
+     try{let ev=await googleFetch(`calendars/${encodeURIComponent(a.calendarId)}/events/${encodeURIComponent(link.eventId)}`,token,{method:'PATCH',body:JSON.stringify(body)});link.etag=ev.etag;link.pulledEtag=ev.etag;link.sig=s;uploaded++}
+     catch(err){if(/not found|deleted/i.test(String(err.message))&&!x.googleImportedFrom){let ev=await googleFetch(`calendars/${encodeURIComponent(a.calendarId)}/events`,token,{method:'POST',body:JSON.stringify(body)});x.googleLinks[a.id]={eventId:ev.id,calendarId:a.calendarId,etag:ev.etag,pulledEtag:ev.etag,eventType:'default',sig:s};uploaded++}else throw err}
+    }else{let ev=await googleFetch(`calendars/${encodeURIComponent(a.calendarId)}/events`,token,{method:'POST',body:JSON.stringify(body)});x.googleLinks[a.id]={eventId:ev.id,calendarId:a.calendarId,etag:ev.etag,pulledEtag:ev.etag,eventType:'default',sig:s};uploaded++}
+   }catch(err){if(/session expired/i.test(err.message))throw err;pushFailed++;lastPushError=x.title+': '+err.message}
   }
   a.lastSync='Last synced '+new Date().toLocaleString()+` · ${imported} imported, ${uploaded} uploaded`;
-  localStorage.setItem(STORE,JSON.stringify(db));render();renderGoogleAccounts();toast(`Sync complete: ${imported} imported, ${uploaded} uploaded, ${updated} updated (${remoteItems.length} Google events checked${shared.length?`, ${shared.length} shared calendar(s)`:''})`+(sharedFailed.length?` · Could not read: ${sharedFailed.join(', ')}`:''));
+  localStorage.setItem(STORE,JSON.stringify(db));render();renderGoogleAccounts();toast(`Sync complete: ${imported} imported, ${uploaded} uploaded, ${updated} updated (${remoteItems.length} Google events checked${shared.length?`, ${shared.length} shared calendar(s)`:''})`+(sharedFailed.length?` · Could not read: ${sharedFailed.join(', ')}`:'')+(pushFailed?` · ${pushFailed} item(s) could not be sent (${lastPushError})`:''));if(pushFailed)console.warn('Daymark sync: last push error →',lastPushError);if(skippedSpecial)console.info('Daymark sync: skipped',skippedSpecial,'special Google events (birthday / Gmail / focus time etc.)');
  }catch(e){toast('Sync failed: '+e.message)}
  finally{if(syncButton){syncButton.disabled=!googleTokens.has(accountId);syncButton.textContent='↻ Sync now'}}
 }
